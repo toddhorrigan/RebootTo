@@ -1,83 +1,123 @@
-﻿using System;
-using System.Collections.Generic;
 using System.Diagnostics;
-using System.IO;
-using System.Linq;
 using System.Text;
 using System.Text.RegularExpressions;
-using System.Threading.Tasks;
-using System.Windows;
 
-namespace RebootTo
+namespace RebootTo;
+
+/// <summary>Read Windows OS loader entries and request a single-use boot selection.</summary>
+public sealed class BcdService
 {
-    public class BcdService
+    // BCDEdit property names are parsed as tokens; values can contain spaces.
+    private static readonly Regex PropertyLine = new(
+        @"^\s*(?<key>\S+)\s+(?<value>\S.*)$", RegexOptions.Compiled);
+    private static readonly Regex Divider = new(@"^\s*-{3,}\s*$", RegexOptions.Compiled);
+
+    public async Task<IReadOnlyList<BootEntry>> GetBootEntriesAsync(CancellationToken cancellationToken = default)
     {
-        public async Task<List<BootEntry>> GetBootEntriesAsync()
+        // /v requests full identifiers; /enum osloader excludes firmware and resume objects.
+        var result = await RunAsync("bcdedit.exe", ["/enum", "osloader", "/v"], cancellationToken);
+        if (result.ExitCode != 0)
+            throw new InvalidOperationException("Unable to read Windows boot entries. " + result.ErrorText);
+
+        var entries = ParseEntries(result.Output);
+        AppLog.Write($"Read {entries.Count} OS loader entries.");
+        return entries;
+    }
+
+    public async Task SetNextBootAsync(BootEntry entry, CancellationToken cancellationToken = default)
+    {
+        if (entry is null || !IsValidIdentifier(entry.Identifier))
+            throw new ArgumentException("The selected boot entry has an invalid identifier.", nameof(entry));
+
+        var result = await RunAsync("bcdedit.exe", ["/bootsequence", entry.Identifier], cancellationToken);
+        if (result.ExitCode != 0)
+            throw new InvalidOperationException("Windows could not set the next boot selection. " + result.ErrorText);
+        AppLog.Write($"One-time boot sequence set for {entry.Identifier}.");
+    }
+
+    public async Task RestartAsync(CancellationToken cancellationToken = default)
+    {
+        // No /f: do not forcibly close other programs with unsaved work.
+        var result = await RunAsync("shutdown.exe", ["/r", "/t", "0"], cancellationToken);
+        if (result.ExitCode != 0)
+            throw new InvalidOperationException("Windows could not initiate restart. " + result.ErrorText);
+        AppLog.Write("Restart command accepted.");
+    }
+
+    internal static List<BootEntry> ParseEntries(string output)
+    {
+        var lines = output.Replace("\r", "").Split('\n');
+        var entries = new List<BootEntry>();
+        for (var i = 1; i < lines.Length; i++)
         {
-            var output = await ExecuteBcdEditAsync();
-            var lines = output.Split('\n').Select(l => l.Trim()).ToList();
-            var separatorIndexes = lines.Select((l, i) => l == String.Empty ? i : -1).Where(i => i > 0).OrderBy(i => i);
+            if (!Divider.IsMatch(lines[i])) continue;
+            var heading = lines[i - 1].Trim();
+            if (heading.Length == 0) continue;
 
-            var entries = new List<BootEntry>();
-            var firstLine = 1;
-            foreach (var separatorIndex in separatorIndexes)
+            var properties = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            for (var j = i + 1; j < lines.Length; j++)
             {
-                var entryLines = lines.Skip(firstLine).Take(separatorIndex - firstLine).ToArray();
-                if (entryLines.Length < 2)
-                    throw new InvalidOperationException($"Error parsing entry from {firstLine} to {separatorIndex}: " + String.Join("\r\n", entryLines));
-                if (entryLines[1].IndexOf('-') == -1)
-                    throw new InvalidOperationException($"Missing separator line from entry at {firstLine} to {separatorIndex}: " + String.Join("\r\n", entryLines));
-
-                var entry = new BootEntry(entryLines);
-                if (entry.Description != "Windows Boot Manager")
-                    entries.Add(entry);
-                firstLine = separatorIndex + 1;
+                if (Divider.IsMatch(lines[j])) break;
+                var match = PropertyLine.Match(lines[j]);
+                if (match.Success)
+                    properties[match.Groups["key"].Value] = match.Groups["value"].Value.Trim();
             }
-            return entries;
-        }
-
-        public async Task RebootAsync(BootEntry entry)
-        {
-            var output = await ExecuteBcdEditAsync("/bootsequence", entry.Identifier);
-            if (output.Trim() != "The operation completed successfully.")
-                throw new InvalidOperationException("Unable to set boot entry: " + output.Trim());
-            output = await ExecuteAsync("shutdown.exe", "-r", "-t", "0");
-            Application.Current.Shutdown();
-        }
-
-        private Task<string> ExecuteBcdEditAsync(params string[] parameters)
-        {
-            return ExecuteAsync(@"bcdedit.exe", parameters);
-        }
-
-        private Task<string> ExecuteAsync(string program, params string[] parameters)
-        {
-            var args = String.Join(" ", parameters);
-            var startInfo = new ProcessStartInfo(program, args)
+            if (properties.TryGetValue("identifier", out var id) &&
+                properties.TryGetValue("description", out var description) &&
+                IsValidIdentifier(id) && !string.IsNullOrWhiteSpace(description))
             {
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true
-            };
-
-            var tcs = new TaskCompletionSource<string>();
-            var process = Process.Start(startInfo);
-            process.EnableRaisingEvents = true;
-            process.Exited += (sender, eventArgs) =>
-            {
-                var output = process.StandardOutput.ReadToEnd();
-                if (process.ExitCode != 0)
-                {
-                    var error = output + "\r\nERROR\r\n" + process.StandardError.ReadToEnd();
-                    tcs.SetException(new InvalidOperationException($"Error executing: {program} {args}:\r\n{error}"));
-                }
-                else
-                {
-                    tcs.SetResult(output);
-                }
-            };
-            return tcs.Task;
+                entries.Add(new BootEntry { Type = heading, Identifier = id, Description = description });
+            }
         }
+        return entries.GroupBy(e => e.Identifier, StringComparer.OrdinalIgnoreCase)
+                      .Select(g => g.First()).ToList();
+    }
+
+    private static bool IsValidIdentifier(string id)
+    {
+        if (id.Equals("{current}", StringComparison.OrdinalIgnoreCase) ||
+            id.Equals("{default}", StringComparison.OrdinalIgnoreCase)) return true;
+        return id.Length >= 3 && id[0] == '{' && id[^1] == '}' &&
+               Guid.TryParse(id[1..^1], out _);
+    }
+
+    private static async Task<CommandResult> RunAsync(string program, IReadOnlyList<string> args,
+        CancellationToken cancellationToken)
+    {
+        var info = new ProcessStartInfo(program)
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            StandardOutputEncoding = Encoding.UTF8,
+            StandardErrorEncoding = Encoding.UTF8
+        };
+        foreach (var arg in args) info.ArgumentList.Add(arg);
+
+        using var process = new Process { StartInfo = info };
+        AppLog.Write($"Running {program} {string.Join(" ", args)}");
+        if (!process.Start()) throw new InvalidOperationException($"Could not start {program}.");
+        // Drain both streams concurrently to avoid pipe-buffer deadlocks.
+        var stdout = process.StandardOutput.ReadToEndAsync(cancellationToken);
+        var stderr = process.StandardError.ReadToEndAsync(cancellationToken);
+        try
+        {
+            await process.WaitForExitAsync(cancellationToken);
+            await Task.WhenAll(stdout, stderr);
+        }
+        catch (OperationCanceledException)
+        {
+            if (!process.HasExited) process.Kill(entireProcessTree: true);
+            throw;
+        }
+        var result = new CommandResult(process.ExitCode, stdout.Result, stderr.Result);
+        if (result.ExitCode != 0) AppLog.Write($"{program} failed ({result.ExitCode}): {result.ErrorText}");
+        return result;
+    }
+
+    private sealed record CommandResult(int ExitCode, string Output, string Error)
+    {
+        public string ErrorText => string.IsNullOrWhiteSpace(Error) ? Output.Trim() : Error.Trim();
     }
 }

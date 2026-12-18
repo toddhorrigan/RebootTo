@@ -1,0 +1,31 @@
+<Window x:Class="RebootTo.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="RebootTo | One-time Windows boot selection" Width="760" Height="480"
+        MinWidth="500" MinHeight="360" WindowStartupLocation="CenterScreen"
+        Background="#F4F6F9">
+  <Grid Margin="22">
+    <Grid.RowDefinitions>
+      <RowDefinition Height="Auto"/>
+      <RowDefinition Height="Auto"/>
+      <RowDefinition Height="*"/>
+      <RowDefinition Height="Auto"/>
+      <RowDefinition Height="Auto"/>
+    </Grid.RowDefinitions>
+    <TextBlock Text="Choose your next Windows startup" FontSize="24" FontWeight="SemiBold" Foreground="#183153"/>
+    <TextBlock Grid.Row="1" Margin="0,10,0,14" TextWrapping="Wrap"
+               Text="This changes only the next boot, not your permanent default. Save all open work before restarting." Foreground="#42526B"/>
+    <ListBox x:Name="EntriesList" Grid.Row="2" BorderBrush="#CBD5E1" BorderThickness="1"
+             DisplayMemberPath="DisplayName" SelectionChanged="EntriesList_SelectionChanged"
+             FontSize="15" Padding="8"/>
+    <TextBlock x:Name="StatusText" Grid.Row="3" Margin="0,12,0,12" TextWrapping="Wrap"
+               Text="Loading Windows boot entries..." Foreground="#334155"/>
+    <StackPanel Grid.Row="4" Orientation="Horizontal" HorizontalAlignment="Right">
+      <Button x:Name="RefreshButton" Content="Refresh list" Width="110" Height="36" Margin="0,0,10,0"
+              Click="RefreshButton_Click"/>
+      <Button x:Name="RestartButton" Content="Restart into selected Windows" Width="225" Height="36"
+              IsEnabled="False" Background="#155EAB" Foreground="White" FontWeight="SemiBold"
+              Click="RestartButton_Click"/>
+    </StackPanel>
+  </Grid>
+</Window>
